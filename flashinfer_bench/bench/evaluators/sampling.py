@@ -127,7 +127,15 @@ class SamplingEvaluator(DefaultEvaluator):
 
         # Compute valid sampling mask based on thresholding
         thresholding_method = _detect_thresholding_method(definition)
-        valid_mask = _compute_valid_sampling_mask(probs, thresholding_method, params)
+        valid_mask = None
+        top_p_rank_ctx = None
+        top_p_eps = 5e-2
+        if thresholding_method == "top_p":
+            if "top_p" not in params:
+                raise ValueError("top_p parameter required for top_p sampling definition")
+            top_p_rank_ctx = _build_top_p_rank_context(probs, params["top_p"])
+        else:
+            valid_mask = _compute_valid_sampling_mask(probs, thresholding_method, params)
 
         # Validate correct sampling token set
         for _ in range(cfg.sampling_validation_trials):
@@ -170,26 +178,45 @@ class SamplingEvaluator(DefaultEvaluator):
 
             # Validate thresholding - check samples are within valid mask
             if samples.dim() == 0:
-                samples_flat = samples.unsqueeze(0)
+                samples_flat = samples.unsqueeze(0).to(device=probs.device, dtype=torch.long)
             else:
-                samples_flat = samples.flatten()
+                samples_flat = samples.flatten().to(device=probs.device, dtype=torch.long)
 
-            batch_size = valid_mask.shape[0]
-            for i in range(len(samples_flat)):
-                batch_idx = i % batch_size
-                sample_idx = samples_flat[i].item()
-                if not valid_mask[batch_idx, sample_idx]:
-                    correctness = Correctness(
-                        max_relative_error=float("inf"), max_absolute_error=float("inf")
-                    )
-                    message = f"Sample {sample_idx} is outside valid {thresholding_method} mask for batch {batch_idx}"
-                    print(message, file=sys.stderr)
-                    return correctness, make_eval(
-                        status=EvaluationStatus.INCORRECT_NUMERICAL,
-                        device=device,
-                        log_path=log_path,
-                        correctness=correctness,
-                    )
+            batch_size = expected_probs.shape[0]
+            sample_batch_idx = (
+                torch.arange(samples_flat.numel(), device=samples_flat.device, dtype=torch.long)
+                % batch_size
+            )
+
+            if thresholding_method == "top_p":
+                assert top_p_rank_ctx is not None
+                sample_rank = top_p_rank_ctx["inv_rank"][sample_batch_idx, samples_flat]
+                sample_cumsum = top_p_rank_ctx["cumsum"][sample_batch_idx, sample_rank]
+                top_p_value = top_p_rank_ctx["top_p"][sample_batch_idx]
+                k = top_p_rank_ctx["k"][sample_batch_idx]
+                valid = (sample_rank <= k) | (sample_cumsum <= (top_p_value + top_p_eps))
+            else:
+                assert valid_mask is not None
+                valid = valid_mask[sample_batch_idx, samples_flat]
+
+            if not bool(valid.all().item()):
+                first_bad_idx = int((~valid).nonzero(as_tuple=False)[0].item())
+                bad_batch_idx = int(sample_batch_idx[first_bad_idx].item())
+                bad_sample_idx = int(samples_flat[first_bad_idx].item())
+                correctness = Correctness(
+                    max_relative_error=float("inf"), max_absolute_error=float("inf")
+                )
+                message = (
+                    f"Sample {bad_sample_idx} is outside valid {thresholding_method} mask "
+                    f"for batch {bad_batch_idx}"
+                )
+                print(message, file=sys.stderr)
+                return correctness, make_eval(
+                    status=EvaluationStatus.INCORRECT_NUMERICAL,
+                    device=device,
+                    log_path=log_path,
+                    correctness=correctness,
+                )
 
         try:
             sol_freqs = _sample_token_distributions(
@@ -276,14 +303,23 @@ def _compute_valid_sampling_mask(
             raise ValueError(f"top_k parameter required for {method} but not found")
 
         top_k_param = params["top_k"]
-        for i in range(batch_size):
-            k = int(top_k_param[i].item()) if top_k_param.dim() > 0 else int(top_k_param.item())
+        top_k = top_k_param.to(device=device, dtype=torch.long).flatten()
+        if top_k.numel() == 1 and batch_size > 1:
+            top_k = top_k.repeat(batch_size)
+        if top_k.numel() != batch_size:
+            raise ValueError(
+                f"top_k shape mismatch: expected {batch_size} values, got {top_k.numel()}"
+            )
 
-            if 0 < k < vocab_size:
-                sorted_probs, _ = torch.sort(probs[i], descending=True)
-                # k-th largest value (0-indexed, so k-1)
-                pivot = sorted_probs[k - 1]
-                mask[i] = probs[i] >= pivot  # tie-breaking handling
+        active_rows = (top_k > 0) & (top_k < vocab_size)
+        if active_rows.any():
+            active_probs = probs[active_rows]
+            sorted_probs, _ = torch.sort(active_probs, descending=True, dim=-1)
+            k_active = top_k[active_rows]
+            pivot = sorted_probs.gather(1, (k_active - 1).unsqueeze(-1)).squeeze(-1)
+            mask[active_rows] = mask[active_rows] & (
+                active_probs >= pivot.unsqueeze(-1)
+            )  # tie-breaking handling
 
     # Apply top_p mask with epsilon tolerance
     if method in ["top_p", "top_k_top_p"]:
@@ -291,26 +327,92 @@ def _compute_valid_sampling_mask(
             raise ValueError(f"top_p parameter required for {method} but not found")
 
         top_p_param = params["top_p"]
-        for i in range(batch_size):
-            p = float(top_p_param[i].item()) if top_p_param.dim() > 0 else float(top_p_param.item())
+        top_p = top_p_param.to(device=device, dtype=probs.dtype).flatten()
+        if top_p.numel() == 1 and batch_size > 1:
+            top_p = top_p.repeat(batch_size)
+        if top_p.numel() != batch_size:
+            raise ValueError(
+                f"top_p shape mismatch: expected {batch_size} values, got {top_p.numel()}"
+            )
 
-            if 0 < p < 1:
-                sorted_probs, sorted_indices = torch.sort(probs[i], descending=True)
-                cumsum = torch.cumsum(sorted_probs, dim=0)
+        # Degenerate p<=0 behaves like argmax-only sampling.
+        non_positive_rows = top_p <= 0
+        if non_positive_rows.any():
+            argmax_idx = torch.argmax(probs[non_positive_rows], dim=-1, keepdim=True)
+            argmax_mask = torch.zeros(
+                (int(non_positive_rows.sum().item()), vocab_size), dtype=torch.bool, device=device
+            )
+            argmax_mask.scatter_(1, argmax_idx, True)
+            mask[non_positive_rows] = mask[non_positive_rows] & argmax_mask
 
-                # Find tokens in nucleus (cumsum <= p + eps for numerical tolerance)
-                nucleus_mask = cumsum <= (p + eps)
+        active_rows = (top_p > 0) & (top_p < 1)
+        if active_rows.any():
+            active_probs = probs[active_rows]
+            active_top_p = top_p[active_rows].unsqueeze(-1)
+            sorted_probs, sorted_indices = torch.sort(active_probs, descending=True, dim=-1)
+            cumsum = torch.cumsum(sorted_probs, dim=-1)
 
-                if not nucleus_mask.any():
-                    nucleus_mask[0] = True
+            # Keep all tokens in the strict nucleus definition used by
+            # definition references: include the first token that crosses p.
+            strict_mask = cumsum <= active_top_p
+            crossing = cumsum > active_top_p
+            first_crossing_idx = torch.argmax(crossing.to(torch.int32), dim=-1, keepdim=True)
+            has_crossing = crossing.any(dim=-1, keepdim=True)
+            if has_crossing.any():
+                strict_mask.scatter_(1, first_crossing_idx, has_crossing)
 
-                # Map back to original indices
-                p_mask = torch.zeros(vocab_size, dtype=torch.bool, device=device)
-                p_mask[sorted_indices[nucleus_mask]] = True
+            # Also allow a small numerical tolerance around the boundary.
+            tol_mask = cumsum <= (active_top_p + eps)
+            nucleus_mask = strict_mask | tol_mask
 
-                mask[i] = mask[i] & p_mask
+            # Fall back to the top token if numerical issues removed all tokens.
+            empty_rows = ~nucleus_mask.any(dim=-1)
+            if empty_rows.any():
+                nucleus_mask[empty_rows, 0] = True
+
+            p_mask = torch.zeros_like(active_probs, dtype=torch.bool, device=device)
+            p_mask.scatter_(1, sorted_indices, nucleus_mask)
+            mask[active_rows] = mask[active_rows] & p_mask
 
     return mask
+
+
+def _build_top_p_rank_context(probs: torch.Tensor, top_p: torch.Tensor) -> Dict[str, torch.Tensor]:
+    if probs.dim() == 1:
+        probs = probs.unsqueeze(0)
+
+    batch_size, vocab_size = probs.shape
+    top_p = top_p.to(device=probs.device, dtype=probs.dtype).flatten()
+    if top_p.numel() == 1 and batch_size > 1:
+        top_p = top_p.repeat(batch_size)
+    if top_p.numel() != batch_size:
+        raise ValueError(f"top_p shape mismatch: expected {batch_size} values, got {top_p.numel()}")
+
+    sorted_probs, sorted_indices = torch.sort(probs, descending=True, dim=-1)
+    cumsum = torch.cumsum(sorted_probs, dim=-1)
+
+    crossing = cumsum >= top_p.unsqueeze(-1)
+    has_crossing = crossing.any(dim=-1)
+    first_crossing = torch.argmax(crossing.to(torch.int32), dim=-1)
+
+    k = torch.where(has_crossing, first_crossing, torch.full_like(first_crossing, vocab_size - 1))
+    k = torch.where(top_p <= 0, torch.zeros_like(k), k)
+    k = torch.where(top_p >= 1, torch.full_like(k, vocab_size - 1), k)
+
+    inv_rank = torch.empty_like(sorted_indices)
+    ranks = (
+        torch.arange(vocab_size, device=probs.device, dtype=sorted_indices.dtype)
+        .unsqueeze(0)
+        .expand_as(sorted_indices)
+    )
+    inv_rank.scatter_(1, sorted_indices, ranks)
+
+    return {
+        "inv_rank": inv_rank.to(torch.long),
+        "k": k.to(torch.long),
+        "cumsum": cumsum,
+        "top_p": top_p,
+    }
 
 
 def _sample_token_distributions(
@@ -327,7 +429,7 @@ def _sample_token_distributions(
 
     # Repeat entire input batch to fill up to target_batch_size for efficient sampling
     target_batch_size = 10000
-    repeat_count = target_batch_size // original_batch_size
+    repeat_count = max(1, target_batch_size // original_batch_size)
     actual_batch_size = repeat_count * original_batch_size
 
     input_names = list(definition.inputs.keys())
@@ -360,9 +462,12 @@ def _sample_token_distributions(
     counters = torch.zeros(
         (original_batch_size, vocab_size), dtype=torch.int64, device=torch.device(device)
     )
+    samples_per_batch = torch.zeros(
+        (original_batch_size,), dtype=torch.int64, device=torch.device(device)
+    )
 
     trials_needed = (num_trials + repeat_count - 1) // repeat_count
-    total_samples_per_batch = 0
+    cached_batch_idx = None
 
     for _ in range(trials_needed):
         if is_dps:
@@ -377,20 +482,35 @@ def _sample_token_distributions(
         # Get samples tensor (first output based on definition order)
         samples = out[0]
 
-        if samples.dim() == 0:
-            # Single sample - assign to first batch element
-            sample_idx = samples.item()
-            counters[0, sample_idx] += 1
-            total_samples_per_batch += 1
-        else:
-            # slice and accumulate per original batch element
-            samples_flat = samples.flatten()
-            for i in range(samples_flat.numel()):
-                batch_idx = i % original_batch_size
-                sample_idx = samples_flat[i].item()
-                counters[batch_idx, sample_idx] += 1
-            total_samples_per_batch += repeat_count
+        samples_flat = samples.flatten().to(device=counters.device, dtype=torch.long)
+        if samples_flat.numel() == 0:
+            continue
+
+        if (
+            cached_batch_idx is None
+            or cached_batch_idx.numel() != samples_flat.numel()
+            or cached_batch_idx.device != samples_flat.device
+        ):
+            cached_batch_idx = (
+                torch.arange(samples_flat.numel(), device=samples_flat.device, dtype=torch.long)
+                % original_batch_size
+            )
+        batch_idx = cached_batch_idx
+
+        valid = (samples_flat >= 0) & (samples_flat < vocab_size)
+        if not bool(valid.all().item()):
+            samples_flat = samples_flat[valid]
+            batch_idx = batch_idx[valid]
+            if samples_flat.numel() == 0:
+                continue
+
+        linear_idx = batch_idx * vocab_size + samples_flat
+        counters.view(-1).scatter_add_(0, linear_idx, torch.ones_like(linear_idx, dtype=torch.int64))
+        samples_per_batch.scatter_add_(
+            0, batch_idx, torch.ones_like(batch_idx, dtype=torch.int64)
+        )
 
     # [batch_size, vocab_size]
-    frequencies = counters.float() / total_samples_per_batch
+    denom = samples_per_batch.clamp_min(1).to(torch.float32).unsqueeze(-1)
+    frequencies = counters.float() / denom
     return frequencies
